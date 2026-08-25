@@ -112,7 +112,18 @@ def _js_runtime() -> list[str]:
 def _build_frontend() -> None:
     runtime = _js_runtime()
     print(f"Building frontend with {' '.join(runtime)} in {VIEWER_DIR} ...", file=sys.stderr)
-    subprocess.run([*runtime, "install"], cwd=VIEWER_DIR, check=True)
+    install_cmd = [*runtime, "install"]
+    if runtime[0] == "pnpm" or (len(runtime) > 1 and runtime[1] == "pnpm"):
+        install_cmd = [*runtime, "install", "--config.ignored-builds=false"]
+    try:
+        subprocess.run(install_cmd, cwd=VIEWER_DIR, check=True)
+    except subprocess.CalledProcessError:
+        if shutil.which("npm"):
+            print("Package install failed, falling back to npm install...", file=sys.stderr)
+            subprocess.run(["npm", "install"], cwd=VIEWER_DIR, check=True)
+            runtime = ["npm"]
+        else:
+            raise
     subprocess.run([*runtime, "run", "build"], cwd=VIEWER_DIR, check=True)
     build_dir = VIEWER_DIR / "build" / "client"
     if not build_dir.is_dir():
