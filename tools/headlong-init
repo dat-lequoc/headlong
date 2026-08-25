@@ -289,13 +289,25 @@ EOF
 # API key: find one, or ask for one, and prove it works
 # ---------------------------------------------------------------------------
 
-_have_key() {
-    [[ -n "${ANTHROPIC_API_KEY:-}${OPENAI_API_KEY:-}${GEMINI_API_KEY:-}${OPENROUTER_API_KEY:-}" ]] \
-        || [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] \
+_have_explicit_api_key() {
+    [[ -n "${ANTHROPIC_API_KEY:-}${OPENAI_API_KEY:-}${GEMINI_API_KEY:-}${OPENROUTER_API_KEY:-}" ]]
+}
+
+_has_antigravity() {
+    [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] \
         || [[ "${HEADLONG_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] \
         || [[ "${USE_ANTIGRAVITY:-}" == "1" ]] \
         || [[ "${HEADLONG_USE_ANTIGRAVITY:-}" == "1" ]] \
-        || { command -v agy >/dev/null 2>&1 && [[ -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || -f "$HOME/.dsh/storages/antigravity-oauth.json" ]]; }
+        || command -v agy >/dev/null 2>&1 \
+        || [[ -x "$HOME/.local/bin/agy" ]] \
+        || [[ -x "/root/.local/bin/agy" ]] \
+        || [[ -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]] \
+        || [[ -f "$HOME/.dsh/storages/antigravity-oauth.json" ]] \
+        || [[ -f "/root/.dsh/storages/antigravity-oauth.json" ]]
+}
+
+_have_key() {
+    _have_explicit_api_key || _has_antigravity
 }
 
 _key_var_for() {  # guess the provider env var from the key's prefix
@@ -323,7 +335,7 @@ _first_key_var() {  # first provider var that is set (llm's priority order)
     for var in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY; do
         [[ -n "${!var:-}" ]] && { echo "$var"; return 0; }
     done
-    if [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] || [[ "${HEADLONG_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] || command -v agy >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/agy" ]] || [[ -f "$HOME/.dsh/storages/antigravity-oauth.json" ]]; then
+    if _has_antigravity; then
         echo "ANTIGRAVITY"
         return 0
     fi
@@ -342,6 +354,15 @@ _llm_ok() {
 }
 
 _prompt_key() {
+    if _has_antigravity; then
+        if ask_yn "Google Antigravity (agy) detected. Use gemini-3.7-flash (no API key needed)?"; then
+            _env_set "$HEADLONG_HOME/.env" "LLM_PROVIDER" "antigravity"
+            _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "gemini-3.7-flash"
+            _env_set "$HEADLONG_HOME/.env" "SHELLM_EFFORT" "high"
+            return 0
+        fi
+    fi
+
     local key="" var="" tries=0
     # Empty input (a stray Enter, a paste that didn't take) just asks again;
     # Ctrl-C or Ctrl-D (EOF on the tty) gives up.
@@ -384,6 +405,14 @@ _prompt_key() {
 }
 
 _ensure_api_key() {
+    # Auto-detect Antigravity (agy) when no other API key is explicitly set
+    if ! _have_explicit_api_key && _has_antigravity; then
+        info "Google Antigravity (agy) detected — using gemini-3.7-flash (high effort) with no API key needed"
+        _env_set "$HEADLONG_HOME/.env" "LLM_PROVIDER" "antigravity"
+        _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "gemini-3.7-flash"
+        _env_set "$HEADLONG_HOME/.env" "SHELLM_EFFORT" "high"
+    fi
+
     if ! _have_key && [[ "$HAS_TTY" -eq 0 ]]; then
         die "no API key found. Set ANTHROPIC_API_KEY (or OPENAI/GEMINI/OPENROUTER_API_KEY), or put it in $HEADLONG_HOME/.env"
     fi
@@ -413,6 +442,7 @@ EOF
     if [[ "$_fvar" == "ANTIGRAVITY" ]]; then
         [[ -z "${LLM_PROVIDER:-}" ]] && _env_set "$HEADLONG_HOME/.env" "LLM_PROVIDER" "antigravity"
         [[ -z "${SHELLM_EFFORT:-}" ]] && _env_set "$HEADLONG_HOME/.env" "SHELLM_EFFORT" "high"
+        [[ -z "${SHELLM_MODEL:-}" ]] && _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "gemini-3.7-flash"
     fi
     if [[ -z "${SHELLM_MODEL:-}" ]]; then
         _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "$(_default_model_for "$_fvar")"
