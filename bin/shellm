@@ -52,6 +52,8 @@ if [[ -z "${SHELLM_MODEL:-}" ]]; then
         SHELLM_MODEL="gemini-3.5-flash"
     elif [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
         SHELLM_MODEL="anthropic/claude-sonnet-4.5"
+    elif command -v agy >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/agy" ]] || [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] || [[ -f "$HOME/.dsh/storages/antigravity-oauth.json" ]]; then
+        SHELLM_MODEL="gemini-3.7-flash"
     else
         SHELLM_MODEL="claude-opus-4-7"
     fi

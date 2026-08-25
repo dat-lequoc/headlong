@@ -140,13 +140,13 @@ Usage:
 
 Options:
   -m, --model MODEL        Model to use. Default: picked for whichever API
-                           key is set (Anthropic, then OpenAI, Gemini, OpenRouter)
+                           key is set (Anthropic, OpenAI, Gemini, OpenRouter, Antigravity)
   -s, --system-prompt TEXT System prompt text
   --system-prompt-file F   Read system prompt from file
   -t, --max-tokens N       Max output tokens. Default: model-specific cap
   -M, --messages JSON      Messages array JSON, e.g. [{"role":"user","content":"hi"}]
   --no-stream              Disable streaming (streaming is on by default)
-  --provider NAME          Provider: anthropic, openai, gemini, or openrouter
+  --provider NAME          Provider: anthropic, openai, gemini, openrouter, or antigravity
   --thinking [LEVEL]       Enable thinking (Anthropic: adaptive; Gemini: minimal/low/medium/high)
   --effort LEVEL           Thinking effort/provider output effort
   --raw                    Print raw non-streaming API response JSON
@@ -265,6 +265,8 @@ if [[ -z "$LLM_MODEL" ]]; then
         LLM_MODEL="gemini-3.5-flash"
     elif [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
         LLM_MODEL="anthropic/claude-sonnet-4.5"
+    elif command -v agy >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/agy" ]] || [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] || [[ -f "$HOME/.dsh/storages/antigravity-oauth.json" ]]; then
+        LLM_MODEL="gemini-3.7-flash"
     else
         die "No model specified and no API key found. Set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY, or pass -m MODEL."
     fi
@@ -277,9 +279,25 @@ fi
 detect_provider() {
     local model="$1"
     case "$model" in
+        antigravity/*|agy/*)             echo "antigravity" ;;
         claude-*)                        echo "anthropic" ;;
         gpt-*|o1*|o3*|o4*|chatgpt-*) echo "openai" ;;
-        gemini-*)                        echo "gemini" ;;
+        gemini-3.7*|gemini-3.6*)
+            if [[ -z "${GEMINI_API_KEY:-}" ]] || [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] || [[ -n "${USE_ANTIGRAVITY:-}" ]]; then
+                echo "antigravity"
+            else
+                echo "gemini"
+            fi
+            ;;
+        gemini-*)
+            if [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] || [[ -n "${USE_ANTIGRAVITY:-}" ]]; then
+                echo "antigravity"
+            elif [[ -z "${GEMINI_API_KEY:-}" ]] && (command -v agy >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/agy" ]]); then
+                echo "antigravity"
+            else
+                echo "gemini"
+            fi
+            ;;
         # Vendor-prefixed names (z-ai/glm-5.2, meta-llama/..., etc.) are
         # OpenRouter's model-naming convention.
         */*)                             echo "openrouter" ;;
@@ -289,6 +307,9 @@ detect_provider() {
 
 if [[ -z "$LLM_PROVIDER" ]]; then
     LLM_PROVIDER=$(detect_provider "$LLM_MODEL")
+fi
+if [[ "$LLM_PROVIDER" == "agy" ]]; then
+    LLM_PROVIDER="antigravity"
 fi
 
 # Per-model max output token caps (synchronous APIs, no beta headers).
@@ -495,6 +516,7 @@ build_payload_gemini() {
 
 # OpenRouter is OpenAI-compatible (chat/completions wire format)
 build_payload_openrouter() { build_payload_openai; }
+build_payload_antigravity() { :; }
 
 # ---------------------------------------------------------------------------
 # URL and headers per provider
@@ -502,6 +524,8 @@ build_payload_openrouter() { build_payload_openai; }
 
 get_url_headers() {
     case "$LLM_PROVIDER" in
+        antigravity)
+            ;;
         anthropic)
             [[ -z "${ANTHROPIC_API_KEY:-}" ]] && die "ANTHROPIC_API_KEY is not set"
             url="${LLM_API_URL:-https://api.anthropic.com/v1/messages}"
@@ -821,9 +845,228 @@ stream_gemini() {
 # OpenRouter is OpenAI-compatible (SSE chat/completions chunks)
 stream_openrouter() { stream_openai; }
 
+stream_antigravity() {
+    local _saw_data=0 _err_buf="" _u_in="" _u_out="" _u_think=""
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        local line="${raw_line%$'\r'}"
+        [[ -z "$line" ]] && continue
+
+        local event
+        event=$(printf '%s' "$line" | jq -r '.event // empty' 2>/dev/null || true)
+        if [[ -n "$event" ]]; then
+            _saw_data=1
+            case "$event" in
+                step_update)
+                    local delta
+                    delta=$(printf '%s' "$line" | jq -j '.step_update.text_delta // empty' 2>/dev/null || true)
+                    if [[ -n "$delta" ]]; then
+                        mark_emitted
+                        printf '%s' "$delta"
+                    fi
+                    local u
+                    u=$(printf '%s' "$line" | jq -r 'select(.step_update.usage != null) | [
+                            (.step_update.usage.input_tokens // ""),
+                            (.step_update.usage.output_tokens // ""),
+                            (.step_update.usage.thinking_tokens // "")
+                        ] | @tsv' 2>/dev/null || true)
+                    if [[ -n "$u" ]]; then
+                        IFS=$'\t' read -r _u_in _u_out _u_think <<<"$u"
+                        write_usage "$_u_in" "$_u_out" "$_u_think"
+                    fi
+                    ;;
+                result)
+                    local st
+                    st=$(printf '%s' "$line" | jq -r '.result.status // empty' 2>/dev/null || true)
+                    if [[ "$st" != "SUCCESS" && -n "$st" ]]; then
+                        die "Antigravity stream failed with status: $st"
+                    fi
+                    local u
+                    u=$(printf '%s' "$line" | jq -r 'select(.result.usage != null) | [
+                            (.result.usage.input_tokens // ""),
+                            (.result.usage.output_tokens // ""),
+                            (.result.usage.thinking_tokens // "")
+                        ] | @tsv' 2>/dev/null || true)
+                    if [[ -n "$u" ]]; then
+                        IFS=$'\t' read -r _u_in _u_out _u_think <<<"$u"
+                        write_usage "$_u_in" "$_u_out" "$_u_think"
+                    fi
+                    ;;
+            esac
+        else
+            if [[ "$_saw_data" -eq 0 ]]; then
+                _err_buf="${_err_buf}${line}\n"
+            fi
+        fi
+    done
+    _die_if_no_stream_data
+}
+
 # ---------------------------------------------------------------------------
 # Main execution
 # ---------------------------------------------------------------------------
+
+if [[ "$LLM_PROVIDER" == "antigravity" ]]; then
+    AGY_BIN=$(command -v agy 2>/dev/null || true)
+    if [[ -z "$AGY_BIN" && -x "$HOME/.local/bin/agy" ]]; then
+        AGY_BIN="$HOME/.local/bin/agy"
+    elif [[ -z "$AGY_BIN" && -x "/root/.local/bin/agy" ]]; then
+        AGY_BIN="/root/.local/bin/agy"
+    elif [[ -z "$AGY_BIN" && -x "/usr/local/bin/agy" ]]; then
+        AGY_BIN="/usr/local/bin/agy"
+    fi
+    if [[ -z "$AGY_BIN" ]]; then
+        die "Antigravity CLI (agy) not found on PATH or ~/.local/bin/agy"
+    fi
+
+    # Resolve model and effort
+    raw_model="${LLM_MODEL:-gemini-3.7-flash}"
+    raw_model="${raw_model#antigravity/}"
+    raw_model="${raw_model#agy/}"
+    
+    agy_effort="${LLM_EFFORT:-${LLM_THINKING_LEVEL:-}}"
+    case "$raw_model" in
+        *-high)   raw_model="${raw_model%-high}"; agy_effort="high" ;;
+        *-medium) raw_model="${raw_model%-medium}"; agy_effort="medium" ;;
+        *-low)    raw_model="${raw_model%-low}"; agy_effort="low" ;;
+    esac
+    if [[ -z "$agy_effort" ]]; then
+        case "$raw_model" in
+            gemini-3.7*|gemini-3.6*|gemini-3.5*) agy_effort="high" ;;
+            *) agy_effort="high" ;;
+        esac
+    fi
+    agy_model="$raw_model"
+
+    if [[ -n "$LLM_MESSAGES" ]]; then
+        full_prompt=$(printf '%s' "$LLM_MESSAGES" | jq -r --arg sys "$LLM_SYSTEM" '
+          (if $sys != "" then "System Instructions:
+" + $sys + "
+
+" else "" end) +
+          (if length == 1 and .[0].role == "user" then
+             (if $sys != "" then "User: " + .[0].content else .[0].content end)
+           else
+             map(
+               (if .role == "system" then "System: "
+                elif .role == "user" then "User: "
+                elif .role == "assistant" or .role == "model" then "Assistant: "
+                else .role + ": " end) + .content
+             ) | join("
+
+")
+           end)
+        ')
+    else
+        full_prompt=""
+        [[ -n "$LLM_SYSTEM" ]] && full_prompt="System Instructions:
+${LLM_SYSTEM}
+
+"
+        full_prompt="${full_prompt}${LLM_PROMPT}"
+    fi
+
+    _llm_usage_own=0
+    if [[ -z "$LLM_USAGE_FILE" ]]; then
+        LLM_USAGE_FILE=$(mktemp "${TMPDIR:-/tmp}/llm-usage.XXXXXX")
+        _llm_usage_own=1
+    fi
+    _llm_cleanup_agy() {
+        if [[ "$_llm_usage_own" -eq 1 ]]; then rm -f "$LLM_USAGE_FILE"; fi
+        return 0
+    }
+    trap '_llm_cleanup_agy' EXIT
+
+    [[ "$LLM_RETRIES" =~ ^[0-9]+$ ]] || LLM_RETRIES=0
+    _max_attempts=$(( LLM_RETRIES + 1 ))
+    _attempt=0
+
+    if [[ "$LLM_STREAM" -eq 1 ]]; then
+        while :; do
+            _attempt=$(( _attempt + 1 ))
+            _curl_err=$(mktemp)
+            LLM_RETRY_ERR=$(mktemp)
+            LLM_DATA_MARKER="${LLM_RETRY_ERR}.emitted"
+            _rc=0
+
+            ( stream_antigravity < <("$AGY_BIN" -p "$full_prompt" --model "$agy_model" --effort "$agy_effort" --output-format stream-json --disable-slash-commands 2>"$_curl_err") ) || _rc=$?
+
+            _emitted=0
+            [[ -e "$LLM_DATA_MARKER" ]] && _emitted=1
+            _ce=""
+            [[ -s "$_curl_err" ]] && _ce=$(cat "$_curl_err")
+            _retry_msg=""
+            [[ -s "$LLM_RETRY_ERR" ]] && _retry_msg=$(cat "$LLM_RETRY_ERR")
+            rm -f "$_curl_err" "$LLM_RETRY_ERR" "$LLM_DATA_MARKER"
+
+            if [[ "$_rc" -eq 0 && -z "$_ce" && "$_emitted" -eq 1 ]]; then
+                _llm_note ok
+                _llm_ledger_append
+                break
+            fi
+            if [[ "$_rc" -eq 0 && -z "$_ce" ]]; then
+                _retry_msg="empty response: stream ended without emitting anything"
+                _rc=1
+            fi
+            if [[ "$_emitted" -eq 0 && "$_attempt" -lt "$_max_attempts" ]]; then
+                echo "llm: transient Antigravity failure (attempt $_attempt/$_max_attempts): ${_retry_msg:-${_ce:-exit $_rc}} — retrying" >&2
+                sleep $(( LLM_RETRY_BACKOFF * _attempt ))
+                continue
+            fi
+            [[ -n "$_retry_msg" ]] && { _llm_note error "" "$_retry_msg"; die "$_retry_msg"; }
+            [[ -n "$_ce" ]] && { _llm_note error "" "$_ce"; die "$_ce"; }
+            exit "$_rc"
+        done
+    else
+        while :; do
+            _attempt=$(( _attempt + 1 ))
+            local_resp=$(mktemp)
+            _rc=0
+            "$AGY_BIN" -p "$full_prompt" --model "$agy_model" --effort "$agy_effort" --output-format json --disable-slash-commands > "$local_resp" 2>&1 || _rc=$?
+            
+            if [[ "$_rc" -ne 0 ]]; then
+                err_msg=$(cat "$local_resp")
+                rm -f "$local_resp"
+                if [[ "$_attempt" -lt "$_max_attempts" ]]; then
+                    echo "llm: transient Antigravity failure (attempt $_attempt/$_max_attempts): $err_msg — retrying" >&2
+                    sleep $(( LLM_RETRY_BACKOFF * _attempt ))
+                    continue
+                fi
+                _llm_note error "" "$err_msg"
+                die "Antigravity error: $err_msg"
+            fi
+
+            st=$(jq -r '.status // empty' "$local_resp" 2>/dev/null || true)
+            if [[ "$st" != "SUCCESS" && -n "$st" ]]; then
+                err_msg=$(cat "$local_resp")
+                rm -f "$local_resp"
+                _llm_note error "" "$err_msg"
+                die "Antigravity error (status: $st): $err_msg"
+            fi
+
+            _llm_note ok
+
+            _u=$(jq -r 'select(.usage != null) | [
+                    (.usage.input_tokens // ""),
+                    (.usage.output_tokens // ""),
+                    (.usage.thinking_tokens // "")
+                ] | @tsv' "$local_resp" 2>/dev/null || true)
+            if [[ -n "$_u" ]]; then
+                IFS=$'\t' read -r _u_in _u_out _u_think <<<"$_u"
+                write_usage "$_u_in" "$_u_out" "$_u_think"
+            fi
+            _llm_ledger_append
+
+            if [[ "$LLM_RAW" -eq 1 ]]; then
+                cat "$local_resp"
+            else
+                jq -r '.response // empty' "$local_resp"
+            fi
+            rm -f "$local_resp"
+            break
+        done
+    fi
+    exit 0
+fi
 
 # Build payload. It goes to curl from a file, not from argv: the payload
 # carries the whole prompt, and `-d "$payload"` dies with "Argument list too

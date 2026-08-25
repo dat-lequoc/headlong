@@ -290,7 +290,12 @@ EOF
 # ---------------------------------------------------------------------------
 
 _have_key() {
-    [[ -n "${ANTHROPIC_API_KEY:-}${OPENAI_API_KEY:-}${GEMINI_API_KEY:-}${OPENROUTER_API_KEY:-}" ]]
+    [[ -n "${ANTHROPIC_API_KEY:-}${OPENAI_API_KEY:-}${GEMINI_API_KEY:-}${OPENROUTER_API_KEY:-}" ]] \
+        || [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] \
+        || [[ "${HEADLONG_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] \
+        || [[ "${USE_ANTIGRAVITY:-}" == "1" ]] \
+        || [[ "${HEADLONG_USE_ANTIGRAVITY:-}" == "1" ]] \
+        || { command -v agy >/dev/null 2>&1 && [[ -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || -f "$HOME/.dsh/storages/antigravity-oauth.json" ]]; }
 }
 
 _key_var_for() {  # guess the provider env var from the key's prefix
@@ -309,6 +314,7 @@ _default_model_for() {
         OPENAI_API_KEY)     echo "gpt-5.5" ;;
         GEMINI_API_KEY)     echo "gemini-3.5-flash" ;;
         OPENROUTER_API_KEY) echo "anthropic/claude-sonnet-4.5" ;;
+        ANTIGRAVITY|LLM_PROVIDER|*) echo "gemini-3.7-flash" ;;
     esac
 }
 
@@ -317,12 +323,16 @@ _first_key_var() {  # first provider var that is set (llm's priority order)
     for var in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY; do
         [[ -n "${!var:-}" ]] && { echo "$var"; return 0; }
     done
+    if [[ "${LLM_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] || [[ "${HEADLONG_PROVIDER:-}" =~ ^(antigravity|agy)$ ]] || command -v agy >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/agy" ]] || [[ -f "$HOME/.dsh/storages/antigravity-oauth.json" ]]; then
+        echo "ANTIGRAVITY"
+        return 0
+    fi
     return 1
 }
 
 _key_hint() {  # first/last 4 chars of a key for messages; never the whole thing
     local k="$1"
-    if [[ "${#k}" -ge 20 ]]; then printf '%s...%s' "${k:0:4}" "${k: -4}"; else printf '(empty or short)'; fi
+    if [[ -z "$k" ]]; then printf '(Antigravity / agy)'; elif [[ "${#k}" -ge 20 ]]; then printf '%s...%s' "${k:0:4}" "${k: -4}"; else printf '(empty or short)'; fi
 }
 
 _llm_ok() {
@@ -352,18 +362,25 @@ _prompt_key() {
     var=$(_key_var_for "$key")
     if [[ -z "$var" ]]; then
         local which
-        which=$(ask "Which provider is that key for? (1) Anthropic (2) OpenAI (3) Gemini (4) OpenRouter" "1")
+        which=$(ask "Which provider is that key for? (1) Anthropic (2) OpenAI (3) Gemini (4) OpenRouter (5) Antigravity" "1")
         case "$which" in
             2) var=OPENAI_API_KEY ;;
             3) var=GEMINI_API_KEY ;;
             4) var=OPENROUTER_API_KEY ;;
+            5) var=ANTIGRAVITY ;;
             *) var=ANTHROPIC_API_KEY ;;
         esac
     fi
-    _env_set "$HEADLONG_HOME/.env" "$var" "$key"
-    # Pin the model to this key's provider so a stale key for another
-    # provider in the env can't shadow the one we just validated.
-    _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "$(_default_model_for "$var")"
+    if [[ "$var" == "ANTIGRAVITY" ]]; then
+        _env_set "$HEADLONG_HOME/.env" "LLM_PROVIDER" "antigravity"
+        _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "gemini-3.7-flash"
+        _env_set "$HEADLONG_HOME/.env" "SHELLM_EFFORT" "high"
+    else
+        _env_set "$HEADLONG_HOME/.env" "$var" "$key"
+        # Pin the model to this key's provider so a stale key for another
+        # provider in the env can't shadow the one we just validated.
+        _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "$(_default_model_for "$var")"
+    fi
 }
 
 _ensure_api_key() {
@@ -373,7 +390,7 @@ _ensure_api_key() {
     if ! _have_key; then
         cat >/dev/tty <<'EOF'
 
-Headlong needs an LLM API key (Anthropic, OpenAI, Gemini, or OpenRouter).
+Headlong needs an LLM provider (Antigravity, Anthropic, OpenAI, Gemini, or OpenRouter).
 Paste just the key itself; headlong-init figures out the provider from it.
 
   * Use a DEDICATED, SPEND-CAPPED key. The agent you're about to create
@@ -391,8 +408,14 @@ EOF
     # A predictable default model keeps first-run spend sane (the thinkers
     # otherwise default to an expensive model). Never overrides an existing
     # SHELLM_MODEL from the env or either .env file.
+    local _fvar
+    _fvar=$(_first_key_var || echo "")
+    if [[ "$_fvar" == "ANTIGRAVITY" ]]; then
+        [[ -z "${LLM_PROVIDER:-}" ]] && _env_set "$HEADLONG_HOME/.env" "LLM_PROVIDER" "antigravity"
+        [[ -z "${SHELLM_EFFORT:-}" ]] && _env_set "$HEADLONG_HOME/.env" "SHELLM_EFFORT" "high"
+    fi
     if [[ -z "${SHELLM_MODEL:-}" ]]; then
-        _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "$(_default_model_for "$(_first_key_var)")"
+        _env_set "$HEADLONG_HOME/.env" "SHELLM_MODEL" "$(_default_model_for "$_fvar")"
     fi
 
     # A default identity means an earlier init already validated a key.

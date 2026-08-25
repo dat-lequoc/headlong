@@ -72,6 +72,9 @@ else
         for k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY; do
             grep -q "^$k=" "$HEADLONG_HOME/.env" 2>/dev/null && keys="$keys $k"
         done
+        if [[ -z "$keys" ]] && grep -q "^LLM_PROVIDER=antigravity" "$HEADLONG_HOME/.env" 2>/dev/null; then
+            keys=" Antigravity"
+        fi
         model=$(sed -n 's/^SHELLM_MODEL=//p' "$HEADLONG_HOME/.env" 2>/dev/null | tail -1)
         say "  state home: $HEADLONG_HOME   (.env has:${keys:- no API key}${model:+; model $model})"
     else
