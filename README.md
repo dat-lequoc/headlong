@@ -204,4 +204,6 @@ research project.
 
 ## License
 
-[Apache 2.0](LICENSE). Copyright 2026 Laude Institute.
+Upstream code uses [Apache 2.0](LICENSE). Copyright 2026 Laude Institute.
+
+Original contributions by dat-lequoc in this fork are licensed under [MITNC-1.0](LICENSE-MITNC).
